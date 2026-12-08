@@ -1,0 +1,39 @@
+[
+  {
+    "order_id": "ORD-1001",
+    "email": "ava@example.com",
+    "status": "delivered",
+    "total_usd": 42.0,
+    "items": ["wool socks", "notebook"]
+  },
+  {
+    "order_id": "ORD-1002",
+    "email": "ben@example.com",
+    "status": "shipped",
+    "total_usd": 18.5,
+    "items": ["sticker pack"]
+  },
+  {
+    "order_id": "ORD-SLOW-9",
+    "email": "casey@example.com",
+    "status": "processing",
+    "total_usd": 64.0,
+    "items": ["ceramic mug"],
+    "delay_seconds": 3
+  },
+  {
+    "order_id": "ORD-ERR-9",
+    "email": "devon@example.com",
+    "status": "delivered",
+    "total_usd": 29.0,
+    "items": ["tote bag"],
+    "error": "upstream order service timeout"
+  },
+  {
+    "order_id": "ORD-HIGH-9",
+    "email": "eden@example.com",
+    "status": "delivered",
+    "total_usd": 240.0,
+    "items": ["headphones"]
+  }
+]
