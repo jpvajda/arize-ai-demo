@@ -1,0 +1,17 @@
+[
+  {
+    "id": "ship-01",
+    "title": "Shipping times",
+    "body": "Standard shipping takes 3 to 5 business days. Processing orders stay in processing until the carrier scan."
+  },
+  {
+    "id": "refund-01",
+    "title": "Refund policy",
+    "body": "Refunds are automatic only when the order total is 75 USD or less. Larger orders need a specialist. The refund window is 30 days from delivery."
+  },
+  {
+    "id": "return-01",
+    "title": "Damaged items",
+    "body": "Damaged items can be refunded inside the 30 day window. Ask for the order id, then look the order up before issuing a refund."
+  }
+]

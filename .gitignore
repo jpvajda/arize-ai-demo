@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+friction-log.md
+
+.cursor/
+.agents/
+skills-lock.json
+.arize-tmp-traces/
