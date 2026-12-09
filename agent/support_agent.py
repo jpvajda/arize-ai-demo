@@ -50,12 +50,13 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-# One retry layer, owned here. The SDK client is pinned to a single attempt.
+# One retry layer. 3 attempts, 1s base that doubles, 4s cap, 8s budget per turn.
+# The SDK client is pinned to a single attempt so it cannot stack on this loop.
 RETRY_MAX_ATTEMPTS = _env_int("GEMINI_RETRY_MAX_ATTEMPTS", 3)
 RETRY_BASE_MS = _env_int("GEMINI_RETRY_BASE_MS", 1000)
 RETRY_MAX_BACKOFF_MS = _env_int("GEMINI_RETRY_MAX_BACKOFF_MS", 4000)
 RETRY_BUDGET_MS = _env_int("GEMINI_RETRY_BUDGET_MS", 8000)
-# First N GenerateContent attempts in this process fail with a synthetic 503.
+# Test switch. First N GenerateContent attempts in this process fail with a synthetic 503.
 FORCE_503_ATTEMPTS = _env_int("GEMINI_FORCE_503_ATTEMPTS", 0)
 _force_503_left = FORCE_503_ATTEMPTS
 
