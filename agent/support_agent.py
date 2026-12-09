@@ -7,8 +7,12 @@ in `@tracer.tool` (see agent/tools.py). This module adds the AGENT span.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import random
 import time
+
+from opentelemetry import trace as otel_trace
 
 from tracing_setup import clear_last_llm, get_tracer, use_last_llm_parent
 
@@ -22,13 +26,42 @@ from openinference.instrumentation import using_attributes
 from agent.tools import TOOLS
 from config import GEMINI_MODEL
 
+logger = logging.getLogger("agent")
+
 MODEL = GEMINI_MODEL
 MAX_TOOL_STEPS = 4
 # Free tier for gemini-3.5-flash-lite is 15 requests per minute and 500 per day.
 # 4.5s stays under the per-minute cap. Tests set this to 0.
 MIN_INTERVAL_SECONDS = 4.5
-_MAX_RATE_RETRIES = 4
 _last_request_at = 0.0
+_retry_spent_ms = 0
+
+# 429, 500, 503, and timeouts. Other 4xx codes are not retried.
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 503})
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+# One retry layer, owned here. The SDK client is pinned to a single attempt.
+RETRY_MAX_ATTEMPTS = _env_int("GEMINI_RETRY_MAX_ATTEMPTS", 3)
+RETRY_BASE_MS = _env_int("GEMINI_RETRY_BASE_MS", 1000)
+RETRY_MAX_BACKOFF_MS = _env_int("GEMINI_RETRY_MAX_BACKOFF_MS", 4000)
+RETRY_BUDGET_MS = _env_int("GEMINI_RETRY_BUDGET_MS", 8000)
+# First N GenerateContent attempts in this process fail with a synthetic 503.
+FORCE_503_ATTEMPTS = _env_int("GEMINI_FORCE_503_ATTEMPTS", 0)
+_force_503_left = FORCE_503_ATTEMPTS
+
+
+class GeminiRetryError(RuntimeError):
+    """The next retry wait would exceed the per-turn retry budget."""
 
 SYSTEM_PROMPT = (
     "You are a customer support agent for Northwind Outfitters. "
@@ -51,7 +84,13 @@ def _client_or_create():
             raise SystemExit(
                 "Missing GEMINI_API_KEY. Set it in .env. Do not paste the value into chat."
             )
-        _client = genai.Client(api_key=api_key)
+        # attempts=1 disables SDK retries so they cannot stack on this loop.
+        _client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
     return _client
 
 
@@ -165,33 +204,155 @@ def _pace() -> None:
     _last_request_at = time.monotonic()
 
 
+def _is_timeout(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    try:
+        import httpx
+    except ImportError:
+        return False
+    return isinstance(exc, httpx.TimeoutException)
+
+
+def _failure_attrs(exc: BaseException) -> tuple[int | None, str]:
+    if isinstance(exc, genai_errors.APIError):
+        code = getattr(exc, "code", None)
+        error_type = getattr(exc, "status", None) or type(exc).__name__
+        return (code if isinstance(code, int) else None, str(error_type))
+    if _is_timeout(exc):
+        return (None, "timeout")
+    return (None, type(exc).__name__)
+
+
+def _retry_reason(exc: BaseException) -> tuple[int | None, str] | None:
+    """(status_code, error_type) when the error is retryable, else None."""
+    if isinstance(exc, genai_errors.APIError):
+        code = getattr(exc, "code", None)
+        if code in _RETRYABLE_STATUS_CODES:
+            return _failure_attrs(exc)
+        return None
+    if _is_timeout(exc):
+        return (None, "timeout")
+    return None
+
+
+def _backoff_ms(attempt: int) -> int:
+    """Jittered exponential wait for a failed attempt. Never above the cap."""
+    growth = RETRY_BASE_MS * (2 ** (attempt - 1))
+    capped = min(RETRY_MAX_BACKOFF_MS, growth)
+    return int(capped * random.uniform(0.5, 1.0))
+
+
+def _next_wait_ms(attempt: int, exc: BaseException, status_code: int | None) -> int:
+    """Milliseconds to sleep, or raise when the wait does not fit the budget."""
+    wait_ms = _backoff_ms(attempt)
+    if status_code == 429:
+        quota_s = _quota_wait(getattr(exc, "details", None))
+        if quota_s is None:
+            raise SystemExit(
+                f"Gemini free-tier daily cap is exhausted for {MODEL}. "
+                "It resets at midnight Pacific."
+            ) from exc
+        wait_ms = max(wait_ms, int(round(quota_s * 1000)))
+    remaining = RETRY_BUDGET_MS - _retry_spent_ms
+    if wait_ms > remaining:
+        raise GeminiRetryError(
+            f"Gemini retry budget exhausted after attempt {attempt}/{RETRY_MAX_ATTEMPTS}: "
+            f"next wait {wait_ms}ms exceeds remaining {remaining}ms."
+        ) from exc
+    return wait_ms
+
+
+def _mark_attempt_failed(
+    span, exc: BaseException, status_code: int | None, error_type: str
+) -> None:
+    span.set_attribute("error.type", error_type)
+    if status_code is not None:
+        span.set_attribute("http.response.status_code", status_code)
+    span.record_exception(exc)
+    detail = error_type if status_code is None else f"{status_code} {error_type}"
+    span.set_status(otel_trace.Status(otel_trace.StatusCode.ERROR, detail))
+
+
+def _log_retry(attempt: int, status_code: int | None, error_type: str, wait_ms: int) -> None:
+    current = otel_trace.get_current_span().get_span_context()
+    trace_id = current.trace_id if current is not None and current.is_valid else 0
+    logger.info(
+        "gemini retry: attempt %d/%d failed status=%s error=%s backoff_ms=%d trace_id=%032x",
+        attempt,
+        RETRY_MAX_ATTEMPTS,
+        status_code if status_code is not None else "-",
+        error_type,
+        wait_ms,
+        trace_id,
+    )
+
+
+def _consume_forced_503() -> None:
+    global _force_503_left
+    if _force_503_left <= 0:
+        return
+    _force_503_left -= 1
+    raise genai_errors.ServerError(
+        503,
+        {
+            "error": {
+                "code": 503,
+                "status": "UNAVAILABLE",
+                "message": "forced 503 for retry tracing",
+            }
+        },
+    )
+
+
 def _generate(client, contents, config):
-    for attempt in range(_MAX_RATE_RETRIES + 1):
-        _pace()
-        try:
-            return client.models.generate_content(
-                model=MODEL,
-                contents=contents,
-                config=config,
-            )
-        except genai_errors.APIError as exc:
-            code = getattr(exc, "code", None)
-            if code == 503 and attempt < _MAX_RATE_RETRIES:
-                wait = 15.0
-                print(f"Gemini unavailable (503). Waiting {wait:.0f}s, then retrying.")
-                time.sleep(wait)
-                continue
-            if code != 429 or attempt == _MAX_RATE_RETRIES:
-                raise
-            wait = _quota_wait(getattr(exc, "details", None))
-            if wait is None:
-                raise SystemExit(
-                    f"Gemini free-tier daily cap is exhausted for {MODEL}. "
-                    "It resets at midnight Pacific."
-                ) from exc
-            print(f"Gemini rate limit. Waiting {wait:.0f}s, then retrying.")
-            time.sleep(wait)
-    raise RuntimeError("Gemini rate-limit retries exhausted")
+    global _retry_spent_ms, _last_request_at
+    for attempt in range(1, RETRY_MAX_ATTEMPTS + 1):
+        if attempt == 1:
+            _pace()
+        else:
+            _last_request_at = time.monotonic()
+
+        to_raise: BaseException | None = None
+        wait_ms: int | None = None
+        with tracer.start_as_current_span(
+            "gemini.generate_content.attempt",
+            openinference_span_kind="chain",
+        ) as span:
+            span.set_attribute("retry.attempt", attempt)
+            span.set_attribute("retry.max_attempts", RETRY_MAX_ATTEMPTS)
+            try:
+                _consume_forced_503()
+                response = client.models.generate_content(
+                    model=MODEL,
+                    contents=contents,
+                    config=config,
+                )
+                span.set_status(otel_trace.Status(otel_trace.StatusCode.OK))
+                return response
+            except Exception as exc:
+                status_code, error_type = _failure_attrs(exc)
+                _mark_attempt_failed(span, exc, status_code, error_type)
+                if _retry_reason(exc) is None or attempt >= RETRY_MAX_ATTEMPTS:
+                    to_raise = exc
+                else:
+                    try:
+                        wait_ms = _next_wait_ms(attempt, exc, status_code)
+                    except (GeminiRetryError, SystemExit) as stop:
+                        to_raise = stop
+                    else:
+                        _log_retry(attempt, status_code, error_type, wait_ms)
+        if to_raise is not None:
+            raise to_raise
+        assert wait_ms is not None
+        _retry_spent_ms += wait_ms
+        with tracer.start_as_current_span(
+            "gemini.retry.backoff",
+            openinference_span_kind="chain",
+        ) as backoff:
+            backoff.set_attribute("retry.backoff_ms", wait_ms)
+            time.sleep(wait_ms / 1000.0)
+    raise RuntimeError("Gemini retries exhausted")
 
 
 def _run_tool(call) -> str:
@@ -210,6 +371,8 @@ def _run_tool(call) -> str:
 @tracer.agent
 def run_turn(user_message: str, history: list[dict]) -> str:
     """One customer turn. May call tools, then returns the reply."""
+    global _retry_spent_ms
+    _retry_spent_ms = 0
     clear_last_llm()
     client = _client_or_create()
     contents = _history_to_contents(history)

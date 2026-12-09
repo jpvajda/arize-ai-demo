@@ -8,6 +8,7 @@ error rate move together.
 from __future__ import annotations
 
 import argparse
+import logging
 import time
 import uuid
 
@@ -83,6 +84,15 @@ def main() -> None:
     args = parser.parse_args()
     if args.count < 1:
         raise SystemExit("--count must be at least 1")
+
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    agent_log = logging.getLogger("agent")
+    agent_log.setLevel(logging.INFO)
+    if not agent_log.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+        agent_log.addHandler(handler)
+    agent_log.propagate = False
 
     from agent.support_agent import MIN_INTERVAL_SECONDS, run_session
 
