@@ -6,11 +6,14 @@ in `@tracer.tool` (see agent/tools.py). This module adds the AGENT span.
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import os
 import random
 import time
+from collections import deque
+from contextvars import ContextVar
 
 from opentelemetry import trace as otel_trace
 
@@ -23,6 +26,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 from openinference.instrumentation import using_attributes
 
+from agent import prompts
 from agent.tools import TOOLS
 from config import GEMINI_MODEL
 
@@ -30,10 +34,6 @@ logger = logging.getLogger("agent")
 
 MODEL = GEMINI_MODEL
 MAX_TOOL_STEPS = 4
-# Free tier for gemini-3.5-flash-lite is 15 requests per minute and 500 per day.
-# 4.5s stays under the per-minute cap. Tests set this to 0.
-MIN_INTERVAL_SECONDS = 4.5
-_last_request_at = 0.0
 _retry_spent_ms = 0
 
 # 429, 500, 503, and timeouts. Other 4xx codes are not retried.
@@ -50,6 +50,22 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+# Free tier for gemini-3.5-flash-lite is 15 requests per minute and 500 per day.
+# Stay at 14 in any rolling 60s window. 0 disables the limiter (tests do this).
+RATE_LIMIT_PER_MINUTE = _env_int("GEMINI_RATE_LIMIT_PER_MINUTE", 14)
+RATE_WINDOW_SECONDS = 60.0
+# A refund turn is three calls: lookup, refund, reply. Most others are one or two.
+# Wait for that much room before the AGENT span opens so the wait is not counted as
+# turn latency. Extra calls and retries are covered by the in-turn fallback check.
+TURN_RESERVE = 3
+_request_times: deque[float] = deque()
+# Called as listener(name, args, ok, status) after each tool call. The chat REPL uses
+# it to print a line per call. It adds no spans or attributes.
+TOOL_LISTENER = None
+_last_turn: ContextVar[tuple[str, str] | None] = ContextVar("last_turn", default=None)
+# The prompt for the turn in progress. run_one_turn sets it; run_turn reads it.
+_active_prompt: ContextVar[prompts.Prompt | None] = ContextVar("active_prompt", default=None)
+
 # One retry layer. 3 attempts, 1s base that doubles, 4s cap, 8s budget per turn.
 # The SDK client is pinned to a single attempt so it cannot stack on this loop.
 RETRY_MAX_ATTEMPTS = _env_int("GEMINI_RETRY_MAX_ATTEMPTS", 3)
@@ -63,16 +79,6 @@ _force_503_left = FORCE_503_ATTEMPTS
 
 class GeminiRetryError(RuntimeError):
     """The next retry wait would exceed the per-turn retry budget."""
-
-SYSTEM_PROMPT = (
-    "You are a customer support agent for Northwind Outfitters. "
-    "Use lookup_order, issue_refund, and search_kb. "
-    "Never invent an order id. If the customer does not give one, ask for it. "
-    "Call lookup_order before you issue a refund. "
-    "Refunds succeed only when the order total is 75 USD or less. "
-    "If a tool returns an error or not_found, say so. Do not invent a status or a refund. "
-    "Keep replies under 80 words."
-)
 
 _client = None
 
@@ -196,23 +202,68 @@ def _quota_wait(details) -> float | None:
     return min(max(delay, 1.0), 90.0)
 
 
-def _pace() -> None:
-    global _last_request_at
-    if MIN_INTERVAL_SECONDS > 0 and _last_request_at:
-        wait = MIN_INTERVAL_SECONDS - (time.monotonic() - _last_request_at)
-        if wait > 0:
-            time.sleep(wait)
-    _last_request_at = time.monotonic()
+def _wait_for_capacity(needed: int) -> float:
+    """Sleep until `needed` more requests fit in the rolling window. Returns seconds waited."""
+    limit = RATE_LIMIT_PER_MINUTE
+    if limit <= 0:
+        return 0.0
+    needed = min(needed, limit)
+    waited = 0.0
+    while True:
+        now = time.monotonic()
+        while _request_times and now - _request_times[0] >= RATE_WINDOW_SECONDS:
+            _request_times.popleft()
+        overflow = len(_request_times) + needed - limit
+        if overflow <= 0:
+            return waited
+        # The request at index overflow-1 must age out before there is room.
+        wait = _request_times[overflow - 1] + RATE_WINDOW_SECONDS - now
+        if wait > 1.0:
+            logger.info(
+                "rate limit: waiting %.0fs (%d requests in the last %.0fs, limit %d)",
+                wait,
+                len(_request_times),
+                RATE_WINDOW_SECONDS,
+                limit,
+            )
+        wait = max(wait, 0.01)
+        time.sleep(wait)
+        waited += wait
+
+
+def wait_for_turn_capacity() -> float:
+    """Call before a turn, outside the AGENT span."""
+    return _wait_for_capacity(TURN_RESERVE)
+
+
+def _record_request() -> None:
+    _request_times.append(time.monotonic())
+
+
+def last_turn() -> tuple[str, str] | None:
+    """(trace_id, span_id) as hex for the most recent run_turn in this context."""
+    return _last_turn.get()
+
+
+def _http_modules() -> list:
+    """google-genai 3.x sends through httpx2. Older versions use httpx."""
+    found = []
+    for name in ("httpx2", "httpx"):
+        try:
+            found.append(importlib.import_module(name))
+        except ImportError:
+            pass
+    return found
+
+
+_HTTP_MODULES = _http_modules()
+_TIMEOUTS = (TimeoutError, *(module.TimeoutException for module in _HTTP_MODULES))
+# No response from Gemini: timeouts, DNS failures, dropped connections.
+NETWORK_ERRORS = (*_TIMEOUTS, *(module.TransportError for module in _HTTP_MODULES))
 
 
 def _is_timeout(exc: BaseException) -> bool:
-    if isinstance(exc, TimeoutError):
-        return True
-    try:
-        import httpx
-    except ImportError:
-        return False
-    return isinstance(exc, httpx.TimeoutException)
+    return isinstance(exc, _TIMEOUTS)
 
 
 def _failure_attrs(exc: BaseException) -> tuple[int | None, str]:
@@ -307,12 +358,11 @@ def _consume_forced_503() -> None:
 
 
 def _generate(client, contents, config):
-    global _retry_spent_ms, _last_request_at
+    global _retry_spent_ms
     for attempt in range(1, RETRY_MAX_ATTEMPTS + 1):
-        if attempt == 1:
-            _pace()
-        else:
-            _last_request_at = time.monotonic()
+        # Fallback only. Normally wait_for_turn_capacity already made room.
+        _wait_for_capacity(1)
+        _record_request()
 
         to_raise: BaseException | None = None
         wait_ms: int | None = None
@@ -356,17 +406,34 @@ def _generate(client, contents, config):
     raise RuntimeError("Gemini retries exhausted")
 
 
+def _notify_tool(name: str, args: dict, ok: bool, result: str) -> None:
+    if TOOL_LISTENER is None:
+        return
+    try:
+        status = json.loads(result).get("status")
+    except (ValueError, AttributeError):
+        status = None
+    TOOL_LISTENER(name, args, ok, status)
+
+
 def _run_tool(call) -> str:
     fn = TOOLS.get(call.name)
+    args = _call_args(call)
     if fn is None:
-        return f'{{"status": "error", "message": "unknown tool {call.name}"}}'
+        result = f'{{"status": "error", "message": "unknown tool {call.name}"}}'
+        _notify_tool(call.name, args, False, result)
+        return result
+    ok = True
     try:
         with use_last_llm_parent():
-            result = fn(**_call_args(call))
+            result = fn(**args)
     except Exception as exc:
         # The TOOL span is already ERROR. Feed the failure back to the model.
+        ok = False
         result = json.dumps({"status": "error", "message": str(exc)})
-    return result if isinstance(result, str) else str(result)
+    result = result if isinstance(result, str) else str(result)
+    _notify_tool(call.name, args, ok, result)
+    return result
 
 
 @tracer.agent
@@ -375,11 +442,15 @@ def run_turn(user_message: str, history: list[dict]) -> str:
     global _retry_spent_ms
     _retry_spent_ms = 0
     clear_last_llm()
+    ctx = otel_trace.get_current_span().get_span_context()
+    if ctx is not None and ctx.is_valid:
+        _last_turn.set((f"{ctx.trace_id:032x}", f"{ctx.span_id:016x}"))
     client = _client_or_create()
     contents = _history_to_contents(history)
     contents.append(types.Content(role="user", parts=[types.Part(text=user_message)]))
+    prompt = _active_prompt.get() or prompts.current()
     config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_PROMPT,
+        system_instruction=prompt.text,
         tools=[types.Tool(function_declarations=_declarations())],
         temperature=0.2,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
@@ -408,6 +479,44 @@ def run_turn(user_message: str, history: list[dict]) -> str:
     return final or "I could not produce a reply."
 
 
+def run_one_turn(
+    session_id: str,
+    user_id: str,
+    scenario: str,
+    message: str,
+    history: list[dict],
+    prompt: prompts.Prompt | None = None,
+) -> str:
+    """One turn under session attributes. Appends to history only after a reply.
+
+    The rate-limit wait happens here, before the AGENT span opens. A turn that
+    raises leaves history unchanged. Read `last_turn()` afterward for the ids.
+    `prompt` overrides the process prompt (experiments use it). The prompt name
+    and version go on every span of the turn as metadata.
+    """
+    prompt = prompt or prompts.current()  # may take up to ~3s once, outside the AGENT span
+    wait_for_turn_capacity()
+    _last_turn.set(None)
+    token = _active_prompt.set(prompt)
+    try:
+        with using_attributes(
+            session_id=session_id,
+            user_id=user_id,
+            metadata={
+                "scenario": scenario,
+                "prompt_name": prompt.name,
+                "prompt_version": prompt.version,
+            },
+            tags=[scenario],
+        ):
+            reply = run_turn(message, history)
+    finally:
+        _active_prompt.reset(token)
+    history.append({"role": "user", "content": message})
+    history.append({"role": "assistant", "content": reply})
+    return reply
+
+
 def run_session(
     session_id: str,
     user_id: str,
@@ -416,16 +525,6 @@ def run_session(
 ) -> list[str]:
     """Run every turn under one session.id so Arize groups the conversation."""
     history: list[dict] = []
-    replies: list[str] = []
-    for turn in turns:
-        with using_attributes(
-            session_id=session_id,
-            user_id=user_id,
-            metadata={"scenario": scenario},
-            tags=[scenario],
-        ):
-            reply = run_turn(turn, history)
-        history.append({"role": "user", "content": turn})
-        history.append({"role": "assistant", "content": reply})
-        replies.append(reply)
-    return replies
+    return [
+        run_one_turn(session_id, user_id, scenario, turn, history) for turn in turns
+    ]

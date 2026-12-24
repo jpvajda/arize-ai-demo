@@ -35,5 +35,12 @@
     "status": "delivered",
     "total_usd": 240.0,
     "items": ["headphones"]
+  },
+  {
+    "order_id": "ORD-EDGE-75",
+    "email": "gale@example.com",
+    "status": "delivered",
+    "total_usd": 75.0,
+    "items": ["rain jacket"]
   }
 ]

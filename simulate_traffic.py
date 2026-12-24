@@ -94,12 +94,12 @@ def main() -> None:
         agent_log.addHandler(handler)
     agent_log.propagate = False
 
-    from agent.support_agent import MIN_INTERVAL_SECONDS, run_session
+    from agent.support_agent import RATE_LIMIT_PER_MINUTE, run_session
 
-    if MIN_INTERVAL_SECONDS > 0:
+    if RATE_LIMIT_PER_MINUTE > 0:
         print(
-            f"Pacing Gemini at {MIN_INTERVAL_SECONDS}s between calls "
-            "(free tier is 15 requests/minute)."
+            f"Limiting Gemini to {RATE_LIMIT_PER_MINUTE} requests per rolling minute "
+            "(free tier is 15). Waits happen before each turn."
         )
     sessions = _pick(args.mode, args.count)
     print(f"mode={args.mode} sessions={len(sessions)} project=support-agent")

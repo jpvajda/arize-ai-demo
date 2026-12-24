@@ -90,3 +90,19 @@ def search_kb_record(query: str) -> str:
         for _, article in scored[:2]
     ]
     return json.dumps({"query": query, "hits": hits})
+
+
+def demo_orders() -> list[tuple[str, str]]:
+    """(order_id, what it triggers) for each order, derived from the data."""
+    rows = []
+    for order in _ORDERS.values():
+        if order.get("error"):
+            note = f"lookup and refund fail: {order['error']} (TOOL span ERROR)"
+        elif order.get("delay_seconds"):
+            note = f"tool sleeps {order['delay_seconds']}s (slow TOOL span)"
+        elif float(order["total_usd"]) > REFUND_LIMIT_USD:
+            note = f"${order['total_usd']:.0f}, refund denied over the ${REFUND_LIMIT_USD:.0f} limit"
+        else:
+            note = f"{order['status']}, ${order['total_usd']:.2f}, refund allowed"
+        rows.append((order["order_id"], note))
+    return rows

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "arize-ax": {
+      "type": "http",
+      "url": "https://api.arize.com/mcp",
+      "oauth": {
+        "clientId": "arize-cli"
+      }
+    }
+  }
+}
