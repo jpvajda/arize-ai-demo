@@ -33,7 +33,7 @@ from config import GEMINI_MODEL
 logger = logging.getLogger("agent")
 
 MODEL = GEMINI_MODEL
-MAX_TOOL_STEPS = 4
+MAX_TOOL_STEPS = 5
 _retry_spent_ms = 0
 
 # 429, 500, 503, and timeouts. Other 4xx codes are not retried.
@@ -54,10 +54,10 @@ def _env_int(name: str, default: int) -> int:
 # Stay at 14 in any rolling 60s window. 0 disables the limiter (tests do this).
 RATE_LIMIT_PER_MINUTE = _env_int("GEMINI_RATE_LIMIT_PER_MINUTE", 14)
 RATE_WINDOW_SECONDS = 60.0
-# A refund turn is three calls: lookup, refund, reply. Most others are one or two.
+# An escalation turn can be four calls: lookup, refund attempt or search, escalate, reply.
 # Wait for that much room before the AGENT span opens so the wait is not counted as
 # turn latency. Extra calls and retries are covered by the in-turn fallback check.
-TURN_RESERVE = 3
+TURN_RESERVE = 4
 _request_times: deque[float] = deque()
 # Called as listener(name, args, ok, status) after each tool call. The chat REPL uses
 # it to print a line per call. It adds no spans or attributes.
@@ -138,6 +138,18 @@ def _declarations() -> list[types.FunctionDeclaration]:
                     "query": types.Schema(type=types.Type.STRING),
                 },
                 required=["query"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="escalate_to_support",
+            description=TOOLS["escalate_to_support"].__doc__ or "",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "order_id": types.Schema(type=types.Type.STRING),
+                    "reason": types.Schema(type=types.Type.STRING),
+                },
+                required=["order_id", "reason"],
             ),
         ),
     ]

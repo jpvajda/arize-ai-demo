@@ -8,7 +8,12 @@ from opentelemetry import trace
 
 from tracing_setup import get_tracer
 
-from agent.catalog import issue_refund_record, lookup_order_record, search_kb_record
+from agent.catalog import (
+    escalate_to_support_record,
+    issue_refund_record,
+    lookup_order_record,
+    search_kb_record,
+)
 
 tracer = get_tracer()
 
@@ -48,12 +53,19 @@ def issue_refund(order_id: str, reason: str) -> str:
 
 @tracer.tool
 def search_kb(query: str) -> str:
-    """Search the help center for shipping, refunds, and damaged-item policy."""
+    """Search the help center for shipping, refunds, damaged items, and missing packages."""
     return _run(search_kb_record, query)
+
+
+@tracer.tool
+def escalate_to_support(order_id: str, reason: str) -> str:
+    """Open a support ticket for a human specialist. Use for refunds over 75 USD, missing packages over 75 USD, and order service errors."""
+    return _run(escalate_to_support_record, order_id, reason)
 
 
 TOOLS = {
     "lookup_order": lookup_order,
     "issue_refund": issue_refund,
     "search_kb": search_kb,
+    "escalate_to_support": escalate_to_support,
 }

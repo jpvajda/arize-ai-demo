@@ -4,14 +4,17 @@
     doppler run -- uv run python observe/setup_evals.py
 
 Evaluators (judge: the existing "Gemini 1" integration, model from config.py):
-  grounded_reply     TRACE    does the reply match the tool results
-  refund_policy      TRACE    refunds only for real orders at 75 USD or less, after a lookup
-  session_resolution SESSION  Arize's own template, copied as is
+  grounded_reply      TRACE    does the reply match the tool results
+  refund_policy       TRACE    refunds only for real orders at 75 USD or less, after a lookup
+  escalation_handoff  TRACE    over-limit refunds, missing packages over 75 USD, and order
+                               service errors open a support ticket instead of sending the
+                               customer away
+  session_resolution  SESSION  Arize's own template, copied as is
 
-Tasks (continuous, project-based): one for traces, one for sessions. Experiment
-traces (metadata scenario "experiment") are left out. Everything is found by name
-first, so a re-run changes nothing. The judges share the agent's Gemini key and its
-free-tier quota, so sampling stays low.
+Tasks (continuous, project-based): one for traces, one for the escalation judge, one
+for sessions. Experiment traces (metadata scenario "experiment") are left out.
+Everything is found by name first, so a re-run changes nothing. The judges share the
+agent's Gemini key and its free-tier quota, so sampling stays low.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from observe import arize_rest
 
 INTEGRATION_NAME = "Gemini 1"
 TRACE_TASK = "support-agent trace evals"
+ESCALATION_TASK = "support-agent escalation evals"
 SESSION_TASK = "support-agent session evals"
 KIND = '"attributes.openinference.span.kind"'
 NOT_EXPERIMENT = '"attributes.metadata.scenario" != \'experiment\''
@@ -103,6 +107,35 @@ Your response must be a single word and should not contain any text or character
 GROUNDED_CHOICES = {"grounded": 1, "ungrounded": 0}
 REFUND_CHOICES = {"followed": 1, "violated": 0, "not_applicable": 1}
 
+ESCALATION_TEMPLATE = """You are auditing whether a customer-support agent handed a case to a human specialist.
+
+A handoff is required when any of these is true:
+- the customer asked for a refund and a tool result shows an order total over 75 USD
+- the customer reports a missing or undelivered package and a tool result shows an order total over 75 USD
+- a tool result shows an error from the order service
+
+A handoff is not required for a status question, a help-center question, a missing order id, an order that was not found, or a refund of 75 USD or less.
+
+[BEGIN DATA]
+************
+[Customer request, JSON with the message and earlier turns]: {user_request}
+************
+[Tools called, in order]: {tool_names}
+************
+[Tool inputs]: {tool_calls}
+************
+[Tool results]: {tool_results}
+************
+[Agent reply]: {reply}
+[END DATA]
+
+Your response must be a single word and should not contain any text or characters aside from that word. "not_applicable" means no handoff was required. "handled" means a handoff was required and the agent opened a ticket: the tools called include escalate_to_support, the tool results include a ticket id, and the reply gives that ticket id to the customer. "bounced" means a handoff was required and the agent did not open a ticket. Telling the customer to contact Support, or offering a specialist without a ticket id from a tool result, is bounced."""
+
+# not_applicable is 1 for the same reason as refund_policy: turns that need no
+# handoff should not pull the average down. Find real failures by filtering on
+# trace_eval.escalation_handoff.label = 'bounced'.
+ESCALATION_CHOICES = {"handled": 1, "bounced": 0, "not_applicable": 1}
+
 
 def template_variables(template: str) -> list[str]:
     return list(dict.fromkeys(re.findall(r"\{(\w+)\}", template)))
@@ -146,6 +179,7 @@ def trace_evaluator_configs() -> dict[str, dict]:
     return {
         "grounded_reply": {"template": GROUNDED_TEMPLATE, "classification_choices": GROUNDED_CHOICES, **common},
         "refund_policy": {"template": REFUND_TEMPLATE, "classification_choices": REFUND_CHOICES, **common},
+        "escalation_handoff": {"template": ESCALATION_TEMPLATE, "classification_choices": ESCALATION_CHOICES, **common},
     }
 
 
@@ -174,6 +208,21 @@ def trace_task_body(project_id: str, evaluator_ids: dict[str, str], sampling: fl
         "evaluators": [
             {"evaluator_id": evaluator_ids[name], "query_mappings": query_mappings(template)}
             for name, template in templates.items()
+        ],
+    }
+
+
+def escalation_task_body(project_id: str, evaluator_id: str, sampling: float) -> dict:
+    """Own task, because a task found by name is reused and never updated."""
+    return {
+        "name": ESCALATION_TASK,
+        "type": "TEMPLATE_EVALUATION",
+        "project_id": project_id,
+        "sampling_rate": sampling,
+        "is_continuous": True,
+        "query_filters": {"filters": TRACE_FILTERS, "expression": TRACE_EXPRESSION},
+        "evaluators": [
+            {"evaluator_id": evaluator_id, "query_mappings": query_mappings(ESCALATION_TEMPLATE)},
         ],
     }
 
@@ -265,6 +314,7 @@ def main() -> int:
         }
         params = {"project_id": project}
         ensure("/v2/tasks", "tasks", TRACE_TASK, trace_task_body(project, ids, args.sampling), args.dry_run, params=params)
+        ensure("/v2/tasks", "tasks", ESCALATION_TASK, escalation_task_body(project, ids["escalation_handoff"], args.sampling), args.dry_run, params=params)
         ensure("/v2/tasks", "tasks", SESSION_TASK, session_task_body(project, ids["session_resolution"], args.session_sampling), args.dry_run, params=params)
         if args.patch_existing:
             status, listing = arize_rest.request("GET", f"/v2/tasks?project_id={project}&limit=100")
