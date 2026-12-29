@@ -13,5 +13,10 @@
     "id": "return-01",
     "title": "Damaged items",
     "body": "Damaged items can be refunded inside the 30 day window. Ask for the order id, then look the order up before issuing a refund."
+  },
+  {
+    "id": "missing-01",
+    "title": "Missing packages",
+    "body": "If tracking says delivered and the customer does not have the package, look the order up. When the total is over 75 USD, open a support ticket and give the customer the ticket id. Do not tell the customer to contact Support themselves. When the total is 75 USD or less, follow the refund policy."
   }
 ]

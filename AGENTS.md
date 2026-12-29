@@ -4,7 +4,7 @@ Guide for coding agents working in this repo.
 
 ## What this is
 
-A mock customer-support agent for Northwind Outfitters. It calls Gemini, runs three local tools (order lookup, refund, help-center search), and exports OpenInference traces to Arize AX. One customer turn is one trace. Turns that share a `session.id` form one session.
+A mock customer-support agent for Northwind Outfitters. It calls Gemini, runs four local tools (order lookup, refund, help-center search, support escalation), and exports OpenInference traces to Arize AX. One customer turn is one trace. Turns that share a `session.id` form one session.
 
 ## File map
 
@@ -12,13 +12,13 @@ A mock customer-support agent for Northwind Outfitters. It calls Gemini, runs th
 - `tracing_setup.py`: Arize registration, Gemini instrumentor, last-LLM parent hook, `shutdown()`.
 - `agent/support_agent.py`: `run_turn` (AGENT span), `run_one_turn` (session attributes, history, limiter wait), `_generate` (retry loop), rolling-window rate limiter, `run_session`.
 - `agent/prompts.py`: baseline and candidate system prompts, and `current()`, which loads from Prompt Hub when `ARIZE_PROMPT_LABEL` is set. No tracing imports.
-- `agent/tools.py`: three `@tracer.tool` functions and the `TOOLS` map.
+- `agent/tools.py`: four `@tracer.tool` functions and the `TOOLS` map.
 - `agent/catalog.py`: offline order and help-center logic. No tracing imports.
 - `agent/data/`: `orders.json`, `kb.json`.
 - `chat.py`: terminal chat (`-m` for one turn). `/good` and `/bad` send feedback.
 - `observe/arize_rest.py`: the one REST v2 helper (`request`, `find_named`). Use it; do not write another.
 - `observe/feedback.py`: thumbs up/down plus notes on the AGENT span, through `POST /v2/spans/annotate`. `/bad` also adds the span to the queue "Support Agent Queue".
-- `observe/setup_evals.py`: LLM-judge evaluators and the two online-eval tasks. `--dry-run`, idempotent by name.
+- `observe/setup_evals.py`: LLM-judge evaluators and the three online-eval tasks. `--dry-run`, idempotent by name. A task or evaluator that already exists is reused, not updated.
 - `observe/push_prompt.py`: saves the system prompt to Prompt Hub and sets a label.
 - `experiments/`: `cases.json`, `scoring.py` (pure checks), `run_experiment.py` (runs the real agent, logs an Arize experiment).
 - `docs/arize-tour.md`: hands-on tour of the Arize features this repo exercises.
@@ -38,7 +38,7 @@ Run from the repo root. Prefix live commands with `doppler run --`, since Dopple
 - `uv run python simulate_traffic.py [--count N] [--mode normal|bad-day] [--sleep S]`: live sessions. Default is 6 (one per persona). `--count` cycles personas. `--mode bad-day` runs only `slow_tool` and `tool_error`. `--sleep` is seconds between sessions (default 0.4).
 - `uv run python observe/setup_evals.py [--dry-run] [--sampling 0.25] [--session-sampling 0.5] [--patch-existing]`: evaluators and online-eval tasks. Judges spend Gemini quota.
 - `uv run python observe/push_prompt.py [--dry-run] [--source baseline|candidate] [--label production]`: Prompt Hub.
-- `uv run python experiments/run_experiment.py [--dry-run] [--prompt baseline|candidate] [--limit N]`: live agent, 2 to 3 Gemini calls per case.
+- `uv run python experiments/run_experiment.py [--dry-run] [--prompt baseline|candidate] [--limit N]`: live agent, 2 to 5 Gemini calls per case.
 - `uv run python observe/setup_observability.py [--dry-run]`: creates the dashboard and monitors, and moves existing monitors to a 24 hour window. Needs a project that already has traces. Set `ARIZE_GRAPHQL_URL` to override the GraphQL host.
 - `uv run python tests/test_span_shape.py`: offline check. No keys, no network. Covers spans, retries, limiter, chat, feedback and queue, prompts, scoring, experiment runner, eval and monitor builders. Run it as a script; it does not need pytest.
 
@@ -84,7 +84,7 @@ Experiment turns use scenario `experiment`. The eval task filters and new monito
 
 ## Quotas and cost
 
-- Gemini free tier for `gemini-3.5-flash-lite`: 15 requests per minute, 500 per day (resets at midnight Pacific). The limiter allows 14 requests per rolling 60 s (`GEMINI_RATE_LIMIT_PER_MINUTE`, `0` disables). Every attempt counts, retries included. `run_one_turn` waits for `TURN_RESERVE` (3) free slots before the AGENT span opens; `_generate` re-checks one slot per attempt as a fallback.
+- Gemini free tier for `gemini-3.5-flash-lite`: 15 requests per minute, 500 per day (resets at midnight Pacific). The limiter allows 14 requests per rolling 60 s (`GEMINI_RATE_LIMIT_PER_MINUTE`, `0` disables). Every attempt counts, retries included. `run_one_turn` waits for `TURN_RESERVE` (4) free slots before the AGENT span opens; `_generate` re-checks one slot per attempt as a fallback.
 - Arize online evals use the same Gemini key, so they consume the same quota.
 - Prefer the offline test. Run live scripts only when the user asks or when verifying tracing changes.
 - Arize free plan (user-reported): 25k spans per month, 15-day retention. GraphQL mutations are rejected on free plans, so use REST, the SDK, or MCP.

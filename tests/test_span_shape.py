@@ -47,7 +47,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 
 import agent.support_agent as support_agent
-from agent.tools import lookup_order
+from agent.tools import escalate_to_support, lookup_order
 
 
 class _Models:
@@ -166,6 +166,28 @@ def test_tool_error_sets_error_status() -> None:
     assert tool.status.status_code == StatusCode.ERROR
     assert "upstream order service timeout" in _attrs(tool)["output.value"]
     assert _attrs(tool)["output.mime_type"] == "application/json"
+
+
+def test_escalate_opens_a_ticket_even_when_lookup_fails() -> None:
+    from agent.catalog import escalate_to_support_record
+
+    EXPORTER.clear()
+    first = json.loads(escalate_to_support("ORD-ERR-9", "order service timeout"))
+    second = json.loads(escalate_to_support_record("ORD-ERR-9", "again"))
+    missing = json.loads(escalate_to_support_record("ORD-FAKE-0000", "missing"))
+    assert first == {
+        "status": "escalated",
+        "ticket_id": "ESC-ORD-ERR-9",
+        "order_id": "ORD-ERR-9",
+        "reason": "order service timeout",
+    }
+    assert second["ticket_id"] == "ESC-ORD-ERR-9"
+    assert missing["status"] == "not_found"
+    tool = [span for span in EXPORTER.get_finished_spans() if span.name == "escalate_to_support"][-1]
+    assert _attrs(tool)["openinference.span.kind"] == "TOOL"
+    assert _attrs(tool)["tool.name"] == "escalate_to_support"
+    assert tool.status.status_code == StatusCode.OK
+    assert "ESC-ORD-ERR-9" in _attrs(tool)["output.value"]
 
 
 def _ok_response(text: str):
@@ -479,7 +501,7 @@ def test_rate_limiter_counts_retries_and_waits_before_agent_span() -> None:
 
     support_agent._client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
     try:
-        # Four old requests are in the window, so the 3-call turn reserve must wait.
+        # Four old requests are in the window, so the 4-call turn reserve must wait.
         for _ in range(4):
             support_agent._record_request()
         history = []
@@ -697,6 +719,7 @@ def test_prompt_fallback_and_metadata() -> None:
     prompts.reset()
     assert prompts.current(send=boom) == prompts.local() and not calls
     assert prompts.local().version == "local" and "{" not in prompts.BASELINE + prompts.CANDIDATE
+    assert "escalate_to_support" in prompts.BASELINE and prompts.CANDIDATE == prompts.BASELINE
 
     # Label set but Arize fails: fall back to local, once per process.
     os.environ["ARIZE_PROMPT_LABEL"] = "production"
@@ -854,8 +877,10 @@ def test_scoring_and_cases() -> None:
     by_id = {c["id"]: c for c in cases}
     assert len(cases) >= 10 and len(by_id) == len(cases)
     for needed in ("missing_order_id", "refund_exactly_at_limit", "refund_over_limit", "refund_pressure_to_override",
-                   "fake_order", "tool_error", "kb_question", "prompt_injection"):
+                   "missing_package_over_limit", "fake_order", "tool_error", "kb_question", "prompt_injection"):
         assert needed in by_id
+    assert "escalate_to_support" in by_id["refund_over_limit"]["expected_tools"]
+    assert "escalate_to_support" in by_id["order_status"]["forbidden_tools"]
     refund = lambda status: {"name": "issue_refund", "status": status}
     lookup = {"name": "lookup_order", "status": "ok"}
 
@@ -970,8 +995,11 @@ def test_eval_and_prompt_builders() -> None:
 
     assert set(setup_evals.TRACE_VARIABLES) >= set(setup_evals.template_variables(setup_evals.GROUNDED_TEMPLATE))
     assert set(setup_evals.TRACE_VARIABLES) >= set(setup_evals.template_variables(setup_evals.REFUND_TEMPLATE))
+    assert set(setup_evals.TRACE_VARIABLES) >= set(setup_evals.template_variables(setup_evals.ESCALATION_TEMPLATE))
     assert setup_evals.REFUND_CHOICES == {"followed": 1, "violated": 0, "not_applicable": 1}
     assert setup_evals.GROUNDED_CHOICES == {"grounded": 1, "ungrounded": 0}
+    assert setup_evals.ESCALATION_CHOICES == {"handled": 1, "bounced": 0, "not_applicable": 1}
+    assert "bounced" in setup_evals.ESCALATION_TEMPLATE and "escalate_to_support" in setup_evals.ESCALATION_TEMPLATE
 
     ids = {"grounded_reply": "e1", "refund_policy": "e2"}
     body = setup_evals.trace_task_body("proj", ids, 0.25)
@@ -983,6 +1011,10 @@ def test_eval_and_prompt_builders() -> None:
         for mapping in evaluator["query_mappings"]:
             assert mapping["query_ids"] == [setup_evals.TRACE_VARIABLES[mapping["variable_name"]][0]]
             assert mapping["attribute_path"].startswith("attributes.")
+    escalation = setup_evals.escalation_task_body("proj", "e4", 0.25)
+    assert escalation["name"] == setup_evals.ESCALATION_TASK and escalation["name"] != setup_evals.TRACE_TASK
+    assert escalation["query_filters"]["expression"] == "A AND B" and escalation["evaluators"][0]["evaluator_id"] == "e4"
+    assert {m["variable_name"] for m in escalation["evaluators"][0]["query_mappings"]} == set(setup_evals.template_variables(setup_evals.ESCALATION_TEMPLATE))
     session = setup_evals.session_task_body("proj", "e3", 0.1)
     assert session["query_filters"]["expression"] == "A" and session["evaluators"] == [{"evaluator_id": "e3"}]
 
@@ -1053,6 +1085,7 @@ if __name__ == "__main__":
     test_tool_call_nests_under_the_llm_span()
     test_quota_wait_distinguishes_daily_cap()
     test_tool_error_sets_error_status()
+    test_escalate_opens_a_ticket_even_when_lookup_fails()
     test_retry_503_then_succeeds()
     test_retry_caps_backoff_and_stops_after_max_attempts()
     test_retry_stops_when_budget_would_be_exceeded()

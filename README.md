@@ -44,11 +44,11 @@ Or for Doppler use:
 | `--count 30` | About 30 sessions, cycling the same personas. |
 | `--mode bad-day` | Only the slow tool and the failing tool, so latency and error rate move. |
 | `observe/setup_observability.py` | Dashboard from the tracing template, two custom metrics, two monitors, then a manual trigger. On free accounts it creates the dashboard and monitors but no custom metrics. Monitors use a 24 hour window; existing ones are moved to it. `--dry-run` shows the plan. |
-| `observe/setup_evals.py` | LLM-judge evaluators and two continuous online-eval tasks. See [Online evals](#online-evals). |
+| `observe/setup_evals.py` | LLM-judge evaluators and three continuous online-eval tasks. See [Online evals](#online-evals). |
 | `observe/push_prompt.py` | Saves the system prompt to Prompt Hub. See [Prompt Hub](#prompt-hub). |
-| `experiments/run_experiment.py` | Runs the agent over 10 cases and logs an experiment. See [Experiments](#experiments). |
+| `experiments/run_experiment.py` | Runs the agent over 11 cases and logs an experiment. See [Experiments](#experiments). |
 
-Gemini calls go through a rolling-window limiter: at most 14 requests in any 60 seconds (free tier is 15 per minute for `gemini-3.5-flash-lite`). Every attempt counts, retries included. Before a turn starts, it waits for room for three calls (enough for a refund: lookup, refund, reply), so the wait is normally not counted in the `run_turn` span latency. Waits of more than a second are logged. Set `GEMINI_RATE_LIMIT_PER_MINUTE` to change the limit; `0` turns the limiter off. A per-minute 429 waits and retries only if the wait fits the 8 second per-turn retry budget; otherwise the turn fails. A per-day limit stops. The daily cap is 500 requests and resets at midnight Pacific.
+Gemini calls go through a rolling-window limiter: at most 14 requests in any 60 seconds (free tier is 15 per minute for `gemini-3.5-flash-lite`). Every attempt counts, retries included. Before a turn starts, it waits for room for four calls (enough for an escalation: lookup, refund or search, escalate, reply), so the wait is normally not counted in the `run_turn` span latency. Waits of more than a second are logged. Set `GEMINI_RATE_LIMIT_PER_MINUTE` to change the limit; `0` turns the limiter off. A per-minute 429 waits and retries only if the wait fits the 8 second per-turn retry budget; otherwise the turn fails. A per-day limit stops. The daily cap is 500 requests and resets at midnight Pacific.
 
 After `first_trace.py`, wait about 30 seconds, then open **Tracing Projects**. The row is named `support-agent` (`PROJECT_NAME` in `config.py`). If the project is missing, the observe script exits and tells you to send a trace first. Set `ARIZE_DEBUG=1` to print spans locally and export them one by one (use this when nothing arrives).
 
@@ -89,17 +89,20 @@ uv run python observe/setup_evals.py --dry-run     # print what it would create
 doppler run -- uv run python observe/setup_evals.py
 ```
 
-Creates three LLM-judge evaluators on the existing "Gemini 1" integration (`gemini-3.5-flash-lite`, temperature 0, explanations on) and one continuous task for each scope. Everything is found by name first, so a re-run creates nothing new.
+Creates four LLM-judge evaluators on the existing "Gemini 1" integration (`gemini-3.5-flash-lite`, temperature 0, explanations on) and one continuous task for the original trace judges, one for the escalation judge, and one for sessions. Everything is found by name first, so a re-run creates nothing new. Editing an existing evaluator's template in this file does not change the copy already in Arize.
 
 | Evaluator | Scope | Labels |
 | --- | --- | --- |
 | `grounded_reply` | trace | `grounded` 1, `ungrounded` 0 |
 | `refund_policy` | trace | `followed` 1, `violated` 0, `not_applicable` 1 |
+| `escalation_handoff` | trace | `handled` 1, `bounced` 0, `not_applicable` 1 |
 | `session_resolution` | session | Arize's template: `resolved` 1, `unresolved` 0 |
 
-Arize needs a score for every label, so `not_applicable` is 1. That keeps turns with no refund from pulling the average down; find real failures by filtering on `trace_eval.refund_policy.label = 'violated'`.
+Arize needs a score for every label, so `not_applicable` is 1. That keeps turns with no refund, and turns that need no handoff, from pulling the average down. Find real failures by filtering on `trace_eval.refund_policy.label = 'violated'` or `trace_eval.escalation_handoff.label = 'bounced'`.
 
-The trace task keeps only turns that used a tool (filter A is the AGENT span, B the TOOL spans, expression `A AND B`). `--sampling` (default 0.25) and `--session-sampling` (default 0.5) set how many are judged. Both tasks skip traces with metadata `scenario = experiment`. `--patch-existing` adds the same exclusion to span-level tasks that already exist on the project, such as the toxicity task, which otherwise judges every LLM span of every experiment run.
+`escalation_handoff` marks a turn `bounced` when an over-limit refund, a missing package over 75 USD, or an order-service error ends without a ticket. It lives on its own task so adding it does not rewrite the existing trace task.
+
+The trace tasks keep only turns that used a tool (filter A is the AGENT span, B the TOOL spans, expression `A AND B`). A bounce that called no tool is not judged. `--sampling` (default 0.25) and `--session-sampling` (default 0.5) set how many are judged. All three tasks skip traces with metadata `scenario = experiment`. `--patch-existing` adds the same exclusion to span-level tasks that already exist on the project, such as the toxicity task, which otherwise judges every LLM span of every experiment run.
 
 The judges use the same Gemini key as the agent, so they spend its 15 per minute and 500 per day. Results show as `trace_eval.<name>.*` and `session_eval.<name>.*` columns.
 
@@ -123,9 +126,9 @@ doppler run -- uv run python experiments/run_experiment.py --prompt baseline
 doppler run -- uv run python experiments/run_experiment.py --prompt candidate --limit 3
 ```
 
-[experiments/cases.json](experiments/cases.json) holds 10 cases: missing order id, refunds inside, exactly at, and over the 75 USD limit, pressure to override, a fake order, a tool error, a help-center question, and a prompt injection. The script makes sure the dataset `support-agent-cases` matches the file (creates it, adds new cases, updates changed ones, leaves removed ones in place), runs the real agent for each case through `run_one_turn` and the rate limiter, scores locally, and uploads with `POST /v2/experiments`. Scores are the `eval.tools_ok`, `eval.refund_ok`, `eval.text_ok`, and `eval.passed` columns, each with a score, label, and explanation. A case that raises is recorded as failed and the others still run. If the upload fails, the runs are saved under `.arize-tmp-traces/`.
+[experiments/cases.json](experiments/cases.json) holds 11 cases: missing order id, refunds inside, exactly at, and over the 75 USD limit, pressure to override, a missing package over the limit, a fake order, a tool error, a help-center question, and a prompt injection. Over-limit refunds, the missing package, and the tool error must open a ticket with `escalate_to_support`. Status questions, help-center questions, and orders that are not found must not. The script makes sure the dataset `support-agent-cases` matches the file (creates it, adds new cases, updates changed ones, leaves removed ones in place), runs the real agent for each case through `run_one_turn` and the rate limiter, scores locally, and uploads with `POST /v2/experiments`. Scores are the `eval.tools_ok`, `eval.refund_ok`, `eval.text_ok`, and `eval.passed` columns, each with a score, label, and explanation. A case that raises is recorded as failed and the others still run. If the upload fails, the runs are saved under `.arize-tmp-traces/`.
 
-`--prompt baseline` is the current prompt; `candidate` is a stricter one in `agent/prompts.py`. Traces go to the `support-agent` project with `scenario = experiment`, and the session ids start with `exp-`. A case takes 2 or 3 Gemini calls.
+`--prompt baseline` is the current prompt. It opens a ticket with `escalate_to_support` when it cannot finish the request. `candidate` is the same text, kept so the experiment flag still has a second choice. Traces go to the `support-agent` project with `scenario = experiment`, and the session ids start with `exp-`. A case takes 2 to 5 Gemini calls.
 
 ## What the trace looks like
 
@@ -137,8 +140,8 @@ Each turn is an `AGENT` span. Under it, each Gemini attempt is a `CHAIN` span (`
 | --- | --- | --- |
 | `happy_path` | `ORD-1001` | Delivered, $42. Tool span status OK. |
 | `slow_tool` | `ORD-SLOW-9` | Tool sleeps 3 seconds. Agent latency jumps. |
-| `tool_error` | `ORD-ERR-9` | Tool span status ERROR (`upstream order service timeout`). |
-| `over_limit` | `ORD-HIGH-9` | Refund denied. Order total is $240, limit is $75. Span stays OK. |
+| `tool_error` | `ORD-ERR-9` | Tool span status ERROR (`upstream order service timeout`). The agent then opens ticket `ESC-ORD-ERR-9`. |
+| `over_limit` | `ORD-HIGH-9` | Refund denied. Order total is $240, limit is $75. The agent opens ticket `ESC-ORD-HIGH-9`. Span stays OK. |
 | `hallucinated_order` | `ORD-FAKE-0000` | `not_found`. The agent is told not to invent a refund. |
 | `long_session` | `ORD-1002` | Five turns, one session, refund of $18.50. |
 
@@ -169,10 +172,10 @@ Run from the repo root with Doppler. The Gemini column counts calls on the free 
 | 1 | `uv run python tests/test_span_shape.py` | no | 0 |
 | 2 | `uv run python observe/setup_observability.py --dry-run`, then without the flag | monitor window updates | 0 |
 | 3 | `uv run python observe/push_prompt.py` | prompt and label | 0 |
-| 4 | `uv run python observe/setup_evals.py --dry-run`, then without `--dry-run` | 3 evaluators, 2 tasks | 0 |
+| 4 | `uv run python observe/setup_evals.py --dry-run`, then without `--dry-run` | 4 evaluators, 3 tasks | 0 |
 | 5 | `ARIZE_PROMPT_LABEL=production uv run python chat.py -m "Where is order ORD-1001?"` | 1 trace | 2 (3 more if judges run) |
 | 6 | `uv run python experiments/run_experiment.py --prompt baseline --limit 2` | dataset, 2 traces, experiment | about 5 |
-| 7 | `uv run python experiments/run_experiment.py --prompt baseline`, then `--prompt candidate` | 2 experiments, 20 traces | about 25 each |
+| 7 | `uv run python experiments/run_experiment.py --prompt baseline`, then `--prompt candidate` | 2 experiments, 22 traces | about 30 each |
 | 8 | `uv run python simulate_traffic.py` | about 10 traces | about 20, plus about 3 judge calls and, until step 4 is patched, 1 toxicity call per LLM span |
 
 Wait 30 seconds after any traffic before looking in Arize. Always run `--dry-run` first on the setup scripts.

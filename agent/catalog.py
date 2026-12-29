@@ -76,6 +76,21 @@ def issue_refund_record(order_id: str, reason: str) -> str:
     )
 
 
+def escalate_to_support_record(order_id: str, reason: str) -> str:
+    """Open a ticket. Does not call the order service, so a timed-out order can still escalate."""
+    order = _order(order_id)
+    if order is None:
+        return json.dumps({"status": "not_found", "order_id": order_id, "reason": reason})
+    return json.dumps(
+        {
+            "status": "escalated",
+            "ticket_id": f"ESC-{order['order_id']}",
+            "order_id": order["order_id"],
+            "reason": reason,
+        }
+    )
+
+
 def search_kb_record(query: str) -> str:
     terms = {word.lower() for word in query.split() if len(word) > 2}
     scored: list[tuple[int, dict]] = []
@@ -97,7 +112,7 @@ def demo_orders() -> list[tuple[str, str]]:
     rows = []
     for order in _ORDERS.values():
         if order.get("error"):
-            note = f"lookup and refund fail: {order['error']} (TOOL span ERROR)"
+            note = f"lookup and refund fail: {order['error']} (TOOL span ERROR); escalate_to_support still works"
         elif order.get("delay_seconds"):
             note = f"tool sleeps {order['delay_seconds']}s (slow TOOL span)"
         elif float(order["total_usd"]) > REFUND_LIMIT_USD:

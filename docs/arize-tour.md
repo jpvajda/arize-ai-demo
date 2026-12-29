@@ -28,11 +28,11 @@ Docs: [Human review and labeling queues](https://arize.com/docs/ax/evaluate/huma
 
 ## 4. Online evals (trace and session)
 
-Run `uv run python observe/setup_evals.py --dry-run` to see what it will create, then run it for real. It creates `grounded_reply` and `refund_policy` (trace level) and `session_resolution` (session level), and one continuous task for traces and one for sessions. The trace task judges only turns that used a tool, at 25% sampling. The session task samples 50% of sessions.
+Run `uv run python observe/setup_evals.py --dry-run` to see what it will create, then run it for real. It creates `grounded_reply`, `refund_policy`, and `escalation_handoff` (trace level) and `session_resolution` (session level). One continuous task runs the first two trace judges, a second task runs `escalation_handoff`, and a third runs the session judge. The trace tasks judge only turns that used a tool, at 25% sampling. The session task samples 50% of sessions. A re-run reuses anything that already exists by name and does not update it.
 
-Send traffic with `simulate_traffic.py`. In the traces table, add the **Trace Evaluations** column, or filter on `trace_eval.grounded_reply.label = 'ungrounded'` or `trace_eval.refund_policy.label = 'violated'`. Open a trace and read the **Trace Evals** row, with the judge's explanation. Session results appear in the **Session Evals** row of the session header, and are written to the root span of the session's first trace. Open **Evaluators** in the left nav to see the three evaluators and edit a template.
+Send traffic with `simulate_traffic.py`. In the traces table, add the **Trace Evaluations** column, or filter on `trace_eval.grounded_reply.label = 'ungrounded'`, `trace_eval.refund_policy.label = 'violated'`, or `trace_eval.escalation_handoff.label = 'bounced'`. Open a trace and read the **Trace Evals** row, with the judge's explanation. Session results appear in the **Session Evals** row of the session header, and are written to the root span of the session's first trace. Open **Evaluators** in the left nav to see the four evaluators and edit a template.
 
-`refund_policy` scores `not_applicable` as 1 (a score is required for every label), so its average is the share of turns with no violation. Filter on the label to find real failures.
+`refund_policy` and `escalation_handoff` score `not_applicable` as 1 (a score is required for every label), so their averages are the share of judged turns with no violation. Filter on the label to find real failures. `bounced` means the agent needed to open a support ticket and did not.
 
 Docs: [Trace and session evals](https://arize.com/docs/ax/evaluate/trace-and-session-evals.md), [Run evals on traces](https://arize.com/docs/ax/evaluate/run-evals-on-traces.md). Arize builds the session `{conversation}` transcript itself, so that task has no variable mapping.
 
@@ -42,7 +42,7 @@ Run `doppler run -- uv run python observe/push_prompt.py`. It saves `support-age
 
 To make the agent use the hub copy, set `ARIZE_PROMPT_LABEL=production`. The agent loads it once per process with a 3 second limit and falls back to the local prompt. The turn metadata `prompt_version` shows the version id or `local`. Filter traces on it to compare runs.
 
-In the Playground, attach the dataset `support-agent-cases` (made in step 6) and map `{message}` to the `message` column. Add an evaluator and run. The Playground has no tools, so it tests wording only; use step 6 for real tool behavior.
+In the Playground, attach the dataset `support-agent-cases` (made in step 6) and map `{message}` to the `message` column. Add an evaluator and run. You can also open an LLM span and replay it: the Playground loads that call's messages and tool definitions. Add or edit tools under **Functions**. The Playground shows a tool call but does not run this repo's tools, so use step 6 for the real agent.
 
 Docs: [Prompt Hub](https://arize.com/docs/ax/prompts/prompt-hub.md), [Create a prompt](https://arize.com/docs/ax/prompts/prompt-hub/create-a-prompt.md), [Prompt Playground](https://arize.com/docs/ax/improve/prompt-playground.md). Unverified: the prompt is stored with provider `VERTEX_AI` because the API has no Gemini provider; you may need to switch the provider in the Playground to your "Gemini 1" integration.
 
