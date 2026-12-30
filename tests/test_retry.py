@@ -197,3 +197,15 @@ def test_env_int_falls_back_to_the_default(monkeypatch, raw, expected) -> None:
     else:
         monkeypatch.setenv("TEST_ENV_INT", raw)
     assert support_agent._env_int("TEST_ENV_INT", 7) == expected
+
+
+def test_429_daily_cap_on_final_attempt_still_exits_cleanly(fake_gemini, no_sleep) -> None:
+    models, generate = _generate(
+        fake_gemini,
+        fakes.server_error(503),
+        fakes.server_error(503),
+        fakes.quota_429(daily=True),
+    )
+    with pytest.raises(SystemExit, match="daily cap is exhausted"):
+        generate()
+    assert models.count == 3

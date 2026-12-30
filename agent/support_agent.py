@@ -307,16 +307,21 @@ def _backoff_ms(attempt: int) -> int:
     return int(capped * random.uniform(0.5, 1.0))
 
 
+def _exit_if_daily_cap(exc: BaseException, status_code: int | None) -> None:
+    """Raise a plain-language SystemExit when a 429 means the daily cap."""
+    if status_code == 429 and _quota_wait(getattr(exc, "details", None)) is None:
+        raise SystemExit(
+            f"Gemini free-tier daily cap is exhausted for {MODEL}. "
+            "It resets at midnight Pacific."
+        ) from exc
+
+
 def _next_wait_ms(attempt: int, exc: BaseException, status_code: int | None) -> int:
     """Milliseconds to sleep, or raise when the wait does not fit the budget."""
     wait_ms = _backoff_ms(attempt)
     if status_code == 429:
+        _exit_if_daily_cap(exc, status_code)
         quota_s = _quota_wait(getattr(exc, "details", None))
-        if quota_s is None:
-            raise SystemExit(
-                f"Gemini free-tier daily cap is exhausted for {MODEL}. "
-                "It resets at midnight Pacific."
-            ) from exc
         wait_ms = max(wait_ms, int(round(quota_s * 1000)))
     remaining = RETRY_BUDGET_MS - _retry_spent_ms
     if wait_ms > remaining:
@@ -396,15 +401,16 @@ def _generate(client, contents, config):
             except Exception as exc:
                 status_code, error_type = _failure_attrs(exc)
                 _mark_attempt_failed(span, exc, status_code, error_type)
-                if _retry_reason(exc) is None or attempt >= RETRY_MAX_ATTEMPTS:
-                    to_raise = exc
-                else:
-                    try:
-                        wait_ms = _next_wait_ms(attempt, exc, status_code)
-                    except (GeminiRetryError, SystemExit) as stop:
-                        to_raise = stop
+                try:
+                    # Checked first, so the last attempt reports the cap too.
+                    _exit_if_daily_cap(exc, status_code)
+                    if _retry_reason(exc) is None or attempt >= RETRY_MAX_ATTEMPTS:
+                        to_raise = exc
                     else:
+                        wait_ms = _next_wait_ms(attempt, exc, status_code)
                         _log_retry(attempt, status_code, error_type, wait_ms)
+                except (GeminiRetryError, SystemExit) as stop:
+                    to_raise = stop
         if to_raise is not None:
             raise to_raise
         assert wait_ms is not None

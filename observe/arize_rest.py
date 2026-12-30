@@ -1,7 +1,8 @@
 """The one REST v2 helper every script and the agent share.
 
 `request` never raises and never prints the key. Status 0 means there was no
-response (missing key, network error, or timeout).
+usable response (missing key, network error, timeout, or a success body that is
+not JSON).
 """
 
 from __future__ import annotations
@@ -34,8 +35,12 @@ def request(
     )
     try:
         with urllib.request.urlopen(http, timeout=timeout) as response:
-            raw = response.read().decode()
-            return response.status, json.loads(raw) if raw else {}
+            raw = response.read().decode(errors="replace")
+            try:
+                return response.status, json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                # Status 0, so no caller mistakes this for an empty success.
+                return 0, {"detail": f"invalid JSON in HTTP {response.status} response"}
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")
         try:

@@ -93,3 +93,11 @@ def test_find_named_raises_on_a_failed_list(arize_http):
     arize_http.add("GET", "/v2/things", 403, {"detail": "forbidden"})
     with pytest.raises(RuntimeError, match=r"GET /v2/things failed \(HTTP 403\): forbidden"):
         arize_rest.find_named("/v2/things", "things", "alpha")
+
+
+@pytest.mark.parametrize("body", ["<html>proxy page</html>", "x" * 500])
+def test_non_json_success_body_returns_status_zero(arize_http, body) -> None:
+    arize_http.add("GET", "/v2/projects", 200, body)
+    status, payload = arize_rest.request("GET", "/v2/projects")
+    assert status == 0
+    assert payload == {"detail": "invalid JSON in HTTP 200 response"}
