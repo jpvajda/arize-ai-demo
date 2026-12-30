@@ -1,5 +1,7 @@
 # arize-ai-demo
 
+[![tests](https://github.com/jpvajda/arize-ai-demo/actions/workflows/tests.yml/badge.svg)](https://github.com/jpvajda/arize-ai-demo/actions/workflows/tests.yml)
+
 A mock customer-support agent traced to [Arize AX](https://arize.com/docs/ax/get-started/get-started-tracing). One turn is one trace. Turns that share a `session.id` show up as one session. Tool calls are child spans the Gemini auto-instrumentor does not create on its own.
 
 The collector defaults to the **US** endpoint (`https://otlp.arize.com/v1`). For EU or Canada, set `ARIZE_COLLECTOR_ENDPOINT` in `.env` (values are in `.env.example`).
@@ -52,11 +54,80 @@ Gemini calls go through a rolling-window limiter: at most 14 requests in any 60 
 
 After `first_trace.py`, wait about 30 seconds, then open **Tracing Projects**. The row is named `support-agent` (`PROJECT_NAME` in `config.py`). If the project is missing, the observe script exits and tells you to send a trace first. Set `ARIZE_DEBUG=1` to print spans locally and export them one by one (use this when nothing arrives).
 
-Offline check, no keys and no network:
+## Tests
+
+The tests check that the demo still behaves the same after a change. They need no keys and no network.
 
 ```bash
-uv run python tests/test_span_shape.py
+uv sync
+uv run pytest                               # all tests
+uv run pytest tests/test_retry.py           # one file
+uv run pytest -k rate_limiter               # tests whose name matches
+uv run pytest -x                            # stop at the first failure
 ```
+
+| File in `tests/` | Behaviour it protects |
+| --- | --- |
+| `test_tracing_setup.py` | Arize registration settings (project name, batching, debug, endpoint, missing variables), and the offline setup of the tests themselves. |
+| `test_spans.py` | The span tree (AGENT, attempt CHAIN, LLM, TOOL), attributes, session history, the tool-loop limit, tool declarations. |
+| `test_retry.py` | Which Gemini failures are retried, backoff and retry budget, daily quota handling, one SDK attempt per call. |
+| `test_rate_limiter.py` | The 60 second rolling window, retries counting against it, and waiting before the AGENT span opens. |
+| `test_tools.py` | The four tools, their TOOL spans and error status, escalation, unknown tool names. |
+| `test_catalog.py` | Order lookup, the 75 USD refund limit, the slow and failing orders, help-center search. |
+| `test_data_files.py` | `orders.json`, `kb.json`, `cases.json`, the personas, and the prompt stay consistent with each other. |
+| `test_chat.py` | Chat commands, `-m` output and exit codes, tool lines, failed turns, the queue message. |
+| `test_entry_points.py` | `first_trace.py` and `simulate_traffic.py`. |
+| `test_prompts.py` | Prompt Hub loading, fallback to the local prompt, prompt metadata. |
+| `test_arize_rest.py` | The REST helper: requests, errors, pagination, and keeping the API key out of results. |
+| `test_feedback.py` | Thumbs up and down, notes, and the annotation queue. |
+| `test_experiments.py` | Scoring, the experiment runner, `--dry-run`, a failed case. |
+| `test_observe_scripts.py` | The eval, Prompt Hub, and monitor setup scripts, including that `--dry-run` writes nothing. |
+
+### Why they are safe to run
+
+[tests/conftest.py](tests/conftest.py) sets this up before any application code is imported:
+
+- Fake keys replace whatever is in your shell, including under `doppler run`.
+- `.env` is never read.
+- Any attempt to open a network connection fails the test.
+- Gemini and Arize are faked. No quota is used and nothing is written to Arize.
+- Spans are kept in memory.
+
+Because Gemini and Arize are faked, a passing run does not show that the live services still accept the requests. For that, use the [live commands](#live-commands-in-order).
+
+### Adding a test
+
+Put it in the `tests/test_<area>.py` file for the behaviour, as a plain `def test_...` function. Shared fakes (responses, errors, span helpers) are in [tests/fakes.py](tests/fakes.py); use `import fakes`.
+
+Every test gets `spans` (the spans it produced), and starts with fresh agent state, the rate limiter off. Ask for these fixtures by name when you need them:
+
+| Fixture | What it gives you |
+| --- | --- |
+| `fake_gemini` | A scripted Gemini client. `fake_gemini(*steps)` takes responses or exceptions, one per call. `fake_gemini.lookup_then_reply()` is a ready-made order lookup turn. |
+| `no_sleep` | Records sleeps instead of waiting, and fixes the retry jitter. |
+| `fake_clock` | A clock that moves only when the code sleeps. |
+| `arize_http` | A fake Arize REST API. Add routes with `.add(method, path_prefix, status, payload)`; read `.calls`. |
+| `run_main` | `run_main(module, *argv)` runs a script's `main()` with those arguments. |
+| `out` | A file-like object that keeps what was written. |
+| `register_calls`, `provider` | The Arize registration arguments, and the test tracer provider with its shutdown and flush counts. |
+
+```python
+import fakes
+from agent import support_agent
+
+
+def test_reply_is_returned(fake_gemini, spans):
+    fake_gemini(fakes.text_response("Hello."))
+
+    reply = support_agent.run_one_turn("s-1", "u-1", "chat", "Hi", [])
+
+    assert reply == "Hello."
+    assert spans.one("run_turn")
+```
+
+### CI
+
+[.github/workflows/tests.yml](.github/workflows/tests.yml) runs `uv run pytest` on every push to any branch, and can be started by hand from the Actions tab. It installs from `uv.lock` and uses no secrets. If you change dependencies, commit the updated `uv.lock`, or the run fails.
 
 ## Chat
 
@@ -169,7 +240,7 @@ Run from the repo root with Doppler. The Gemini column counts calls on the free 
 
 | # | Command | Writes to Arize | Gemini calls |
 | --- | --- | --- | --- |
-| 1 | `uv run python tests/test_span_shape.py` | no | 0 |
+| 1 | `uv run pytest` (offline, no Doppler needed) | no | 0 |
 | 2 | `uv run python observe/setup_observability.py --dry-run`, then without the flag | monitor window updates | 0 |
 | 3 | `uv run python observe/push_prompt.py` | prompt and label | 0 |
 | 4 | `uv run python observe/setup_evals.py --dry-run`, then without `--dry-run` | 4 evaluators, 3 tasks | 0 |

@@ -25,7 +25,8 @@ A mock customer-support agent for Northwind Outfitters. It calls Gemini, runs fo
 - `first_trace.py`: one Gemini call, then flush.
 - `simulate_traffic.py`: scripted sessions for six personas.
 - `observe/setup_observability.py`: dashboard, metrics, and monitors through Arize GraphQL or REST.
-- `tests/test_span_shape.py`: offline span, retry, limiter, chat, and feedback checks.
+- `tests/`: offline pytest suite. `conftest.py` (fake keys, network block, in-memory spans, fixtures), `fakes.py` (Gemini, Arize, clock, span helpers), and `test_<area>.py` files: tracing_setup, spans, retry, rate_limiter, tools, catalog, data_files, chat, entry_points, prompts, arize_rest, feedback, experiments, observe_scripts.
+- `.github/workflows/tests.yml`: runs `uv run pytest` on every push, with no secrets.
 - `.env.example`: names of the required variables. Copy to `.env`.
 
 ## Commands
@@ -40,7 +41,7 @@ Run from the repo root. Prefix live commands with `doppler run --`, since Dopple
 - `uv run python observe/push_prompt.py [--dry-run] [--source baseline|candidate] [--label production]`: Prompt Hub.
 - `uv run python experiments/run_experiment.py [--dry-run] [--prompt baseline|candidate] [--limit N]`: live agent, 2 to 5 Gemini calls per case.
 - `uv run python observe/setup_observability.py [--dry-run]`: creates the dashboard and monitors, and moves existing monitors to a 24 hour window. Needs a project that already has traces. Set `ARIZE_GRAPHQL_URL` to override the GraphQL host.
-- `uv run python tests/test_span_shape.py`: offline check. No keys, no network. Covers spans, retries, limiter, chat, feedback and queue, prompts, scoring, experiment runner, eval and monitor builders. Run it as a script; it does not need pytest.
+- `uv run pytest`: offline tests. No keys, no network, no Doppler. CI (`.github/workflows/tests.yml`) runs the same command on every push.
 
 Set `ARIZE_DEBUG=1` to print spans locally and export them one at a time.
 
@@ -86,7 +87,7 @@ Experiment turns use scenario `experiment`. The eval task filters and new monito
 
 - Gemini free tier for `gemini-3.5-flash-lite`: 15 requests per minute, 500 per day (resets at midnight Pacific). The limiter allows 14 requests per rolling 60 s (`GEMINI_RATE_LIMIT_PER_MINUTE`, `0` disables). Every attempt counts, retries included. `run_one_turn` waits for `TURN_RESERVE` (4) free slots before the AGENT span opens; `_generate` re-checks one slot per attempt as a fallback.
 - Arize online evals use the same Gemini key, so they consume the same quota.
-- Prefer the offline test. Run live scripts only when the user asks or when verifying tracing changes.
+- Prefer `uv run pytest`. Run live scripts only when the user asks or when verifying tracing changes.
 - Arize free plan (user-reported): 25k spans per month, 15-day retention. GraphQL mutations are rejected on free plans, so use REST, the SDK, or MCP.
 
 ## Arize access
@@ -97,7 +98,9 @@ Experiment turns use scenario `experiment`. The eval task filters and new monito
 
 ## Conventions
 
-- After changing `agent/` or `tracing_setup.py`, run `uv run python tests/test_span_shape.py`.
+- After changing `agent/`, `tracing_setup.py`, `observe/`, or `experiments/`, run `uv run pytest`.
+- New behaviour gets a test in `tests/test_<area>.py`.
+- Tests never call live services. Use the fixtures and fakes in `tests/`.
 - When commands, flags, or setup steps change, update `README.md` in the same change.
 - Keep secrets out of `config.py`. It holds only non-secret settings.
 - Do not commit `.env`, `friction-log.md`, `.agents/`, `.arize-tmp-traces/`, or `skills-lock.json`. They are gitignored or local-only.
